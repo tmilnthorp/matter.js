@@ -6,7 +6,7 @@
 
 import type { ReportInterruption } from "#interaction/InteractionMessenger.js";
 import { Subscription } from "#interaction/Subscription.js";
-import { Diagnostic, Duration, Millis, Seconds, Timestamp } from "@matter/general";
+import { Diagnostic, Duration, Millis, Seconds, Time, Timestamp } from "@matter/general";
 import type { SubscribeResponse } from "@matter/types";
 import { ClientSubscription } from "./ClientSubscription.js";
 
@@ -19,6 +19,7 @@ export class PeerSubscription extends ClientSubscription {
     readonly #maxPeerResponseTime: Duration;
     readonly #compactPriming: boolean;
     #reportsStarted = 0;
+    #servedAt = Time.nowUs;
     isReading = false;
 
     /** Liveness deadline on the clock of `Time.nowUs`. */
@@ -58,11 +59,37 @@ export class PeerSubscription extends ClientSubscription {
     }
 
     /**
-     * Counts a report the peer started sending on this subscription.  Returns the number to pass to
-     * {@link reportInterrupted} for that report.
+     * When the peer last showed that it serves this subscription: the time the subscription was established, then the
+     * time its latest report started.  On the clock of `Time.nowUs`.
+     */
+    get servedAt() {
+        return this.#servedAt;
+    }
+
+    /**
+     * Counts a report the peer started sending on this subscription and sets {@link servedAt}.  Returns the number to
+     * pass to {@link reportInterrupted} for that report.
      */
     nextReportNumber() {
+        this.#servedAt = Time.nowUs;
         return ++this.#reportsStarted;
+    }
+
+    /**
+     * Closes the subscription because the peer did not resume it: the peer reported a subscription we do not hold
+     * over a session created after {@link servedAt}, and started no report on this subscription within `grace`.
+     */
+    notResumed(grace: Duration) {
+        this.logger.info(
+            "Subscription",
+            Diagnostic.strong(Subscription.idStrOf(this.subscriptionId)),
+            "to peer",
+            this.peer.toString(),
+            "lost: peer returned on a new session and did not resume it within",
+            Diagnostic.strong(Duration.format(grace)),
+        );
+
+        this.close();
     }
 
     /**

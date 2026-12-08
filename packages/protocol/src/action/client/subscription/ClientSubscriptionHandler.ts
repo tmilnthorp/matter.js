@@ -95,6 +95,7 @@ export class ClientSubscriptionHandler implements ProtocolHandler {
                 "Ignoring data report for unknown subscription ID",
                 Diagnostic.strong(Subscription.idStrOf(subscriptionId)),
             );
+            this.#subscriptions.unknownSubscriptionReported(session);
             try {
                 await messenger.sendInvalidSubscription(subscriptionId);
             } finally {

@@ -12,6 +12,8 @@ import type { SecureSession } from "#session/SecureSession.js";
 import {
     BasicSet,
     createPromise,
+    Diagnostic,
+    Duration,
     Environment,
     Environmental,
     InternalError,
@@ -19,6 +21,7 @@ import {
     Logger,
     Millis,
     Observable,
+    Seconds,
     Time,
     Timer,
     Timestamp,
@@ -28,6 +31,16 @@ import type { PeerSubscription } from "./PeerSubscription.js";
 
 const logger = Logger.get("ClientSubscriptions");
 
+/** How long a peer that returned on a new session has to report on a subscription we hold before we replace it. */
+const RESUME_GRACE = Seconds(30);
+
+interface ResumeCheck {
+    timer: Timer;
+
+    /** Creation time of the newest session over which the peer reported an unknown subscription. */
+    returnedAt: Timestamp;
+}
+
 /**
  * A managed set of {@link ActiveSubscription} instances.
  */
@@ -35,6 +48,13 @@ export class ClientSubscriptions implements Lifetime.Owner {
     #lifetime: Lifetime;
     #active = new BasicSet<ClientSubscription>();
     #peers = new PeerAddressMap<Map<number, PeerSubscription>>();
+    #resumeChecks = new PeerAddressMap<ResumeCheck>();
+
+    /**
+     * Until when a peer may still report a subscription we closed, on the clock of `Time.nowUs`.  A subscription that
+     * does not keep the peer's other subscriptions removes the entry.
+     */
+    #closedMayReportUntil = new PeerAddressMap<Timestamp>();
     #timeout?: Timer;
     #blocked = false;
     #inFlightCount = 0;
@@ -139,6 +159,11 @@ export class ClientSubscriptions implements Lifetime.Owner {
         }
         forPeer.set(subscription.subscriptionId, subscription);
 
+        if (!subscription.request.keepSubscriptions) {
+            // The peer ended every other subscription of ours when it accepted this one
+            this.#closedMayReportUntil.delete(subscription.peer);
+        }
+
         this.resetTimer();
     }
 
@@ -158,6 +183,72 @@ export class ClientSubscriptions implements Lifetime.Owner {
     );
 
     /**
+     * Handles a report the peer pushed over `session` for a subscription ID that is not registered.
+     *
+     * A peer that persists subscriptions, as CHIP devices do, resumes them after a restart over a new session and
+     * reports on each at once.  A peer may have persisted subscriptions we replaced earlier but not the one we hold.
+     * Such a peer never reports on the held subscription again, and without this check only
+     * {@link PeerSubscription.timeout} would end it.
+     *
+     * A check starts only when both of these hold:
+     *
+     * - `session` was created after a held subscription of the peer was last served
+     *   ({@link PeerSubscription.servedAt}).  A peer that kept its sessions reports over a session older than that.
+     * - The peer cannot still hold a subscription we closed ourselves.  It reports such a subscription until our
+     *   status tells it to stop, which says nothing about the subscriptions we hold.
+     *
+     * After {@link RESUME_GRACE} each held subscription of the peer is decided:
+     *
+     * | Subscription                                         | Action                          |
+     * |------------------------------------------------------|---------------------------------|
+     * | established after the session was created            | keep                            |
+     * | a report started on it after the session was created | keep                            |
+     * | neither                                              | close, so its owner replaces it |
+     *
+     * A check leaves no subscription that was last served before the session was created, so one session causes at
+     * most one replacement.  A report for an unknown ID over a still newer session restarts the wait of a running
+     * check, so a peer that returns again and again causes at most one replacement per {@link RESUME_GRACE}.
+     *
+     * @see {@link MatterSpecification.v161.Core} § 8.5
+     */
+    unknownSubscriptionReported(session: SecureSession) {
+        if (this.#blocked) {
+            return;
+        }
+
+        const peer = session.peerAddress;
+        const returnedAt = session.createdAt;
+        if (!this.#servedBefore(peer, returnedAt).length) {
+            return;
+        }
+        if ((this.#closedMayReportUntil.get(peer) ?? 0) > Time.nowUs) {
+            return;
+        }
+
+        let check = this.#resumeChecks.get(peer);
+        if (check === undefined) {
+            const timer = Time.getTimer("Subscription resume grace", RESUME_GRACE, () =>
+                this.#resumeGraceExpired(peer),
+            );
+            this.#resumeChecks.set(peer, (check = { timer, returnedAt }));
+        } else if (check.returnedAt >= returnedAt) {
+            return;
+        } else {
+            check.timer.stop();
+            check.returnedAt = returnedAt;
+        }
+        check.timer.start();
+
+        logger.info(
+            "Peer",
+            peer.toString(),
+            "reported an unknown subscription over a new session; waiting",
+            Diagnostic.strong(Duration.format(RESUME_GRACE)),
+            "for it to resume our subscriptions",
+        );
+    }
+
+    /**
      * Close all {@link PeerSubscription}s for a specific peer, triggering re-subscription.
      */
     closeForPeer(address: PeerAddress) {
@@ -175,9 +266,19 @@ export class ClientSubscriptions implements Lifetime.Owner {
      */
     delete(subscription: ClientSubscription) {
         const forPeer = this.#peers.get(subscription.peer);
-        if (forPeer?.delete(subscription.subscriptionId)) {
+        const closed = forPeer?.get(subscription.subscriptionId);
+        if (forPeer !== undefined && closed !== undefined) {
+            forPeer.delete(subscription.subscriptionId);
+
+            // The peer learns of the close from our status to its next report, which it sends within the timeout
+            const mayReportUntil = Timestamp(Time.nowUs + closed.timeout);
+            if ((this.#closedMayReportUntil.get(subscription.peer) ?? 0) < mayReportUntil) {
+                this.#closedMayReportUntil.set(subscription.peer, mayReportUntil);
+            }
+
             if (!forPeer.size) {
                 this.#peers.delete(subscription.peer);
+                this.#endResumeCheck(subscription.peer);
             }
         }
         this.#active.delete(subscription);
@@ -209,6 +310,9 @@ export class ClientSubscriptions implements Lifetime.Owner {
             this.#timeout.stop();
             this.#timeout = undefined;
         }
+        for (const peer of [...this.#resumeChecks.keys()]) {
+            this.#endResumeCheck(peer);
+        }
 
         for (const subscription of this.#active) {
             subscription.close();
@@ -219,6 +323,34 @@ export class ClientSubscriptions implements Lifetime.Owner {
         } finally {
             this.reportStarted[Symbol.dispose]();
         }
+    }
+
+    /** The subscriptions of `peer` that were last served before `time`. */
+    #servedBefore(peer: PeerAddress, time: Timestamp) {
+        return [...(this.#peers.get(peer)?.values() ?? [])].filter(subscription => subscription.servedAt < time);
+    }
+
+    #endResumeCheck(peer: PeerAddress) {
+        this.#resumeChecks.get(peer)?.timer.stop();
+        this.#resumeChecks.delete(peer);
+    }
+
+    #resumeGraceExpired(peer: PeerAddress) {
+        const check = this.#resumeChecks.get(peer);
+        this.#endResumeCheck(peer);
+        if (check === undefined || this.#blocked) {
+            return;
+        }
+
+        const notResumed = this.#servedBefore(peer, check.returnedAt);
+        if (!notResumed.length) {
+            logger.debug("Peer", peer.toString(), "resumed its subscriptions on the new session");
+            return;
+        }
+        for (const subscription of notResumed) {
+            subscription.notResumed(RESUME_GRACE);
+        }
+        this.resetTimer();
     }
 
     /**

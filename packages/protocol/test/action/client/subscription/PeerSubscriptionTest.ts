@@ -111,4 +111,32 @@ describe("PeerSubscription", () => {
             expect(lossLogs()).deep.equal([]);
         });
     });
+
+    describe("servedAt", () => {
+        beforeEach(() => MockTime.reset());
+
+        it("is the time the subscription was established until a report starts", async () => {
+            const subscription = aSubscription();
+            const established = subscription.servedAt;
+
+            await MockTime.advance(Seconds(5));
+            expect(subscription.servedAt).equal(established);
+
+            subscription.nextReportNumber();
+            expect(subscription.servedAt - established).equal(Seconds(5));
+        });
+    });
+
+    describe("notResumed", () => {
+        it("closes the subscription and logs the loss", () => {
+            let closed = 0;
+            const subscription = aSubscription({ onClosed: () => closed++ });
+
+            subscription.notResumed(Seconds(30));
+
+            expect(closed).equal(1);
+            expect(subscription.isClosed).true;
+            expect(lossLogs().filter(line => line.includes("did not resume it")).length).equal(1);
+        });
+    });
 });

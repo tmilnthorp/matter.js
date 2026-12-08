@@ -6,6 +6,7 @@
 
 import { ClientSubscriptions } from "#action/client/subscription/ClientSubscriptions.js";
 import { PeerSubscription } from "#action/client/subscription/PeerSubscription.js";
+import { Subscribe } from "#action/request/Subscribe.js";
 import { FabricManager } from "#fabric/FabricManager.js";
 import { PeerAddress } from "#peer/PeerAddress.js";
 import type { NodeSession } from "#session/NodeSession.js";
@@ -30,6 +31,7 @@ const PEER = PeerAddress({ fabricIndex: FabricIndex(1), nodeId: NodeId(1) });
 
 function fakePeerSub(timeout: Duration, timedOut: () => void, subscriptionId = 1): PeerSubscription {
     return {
+        request: Subscribe({}),
         peer: PEER,
         subscriptionId,
         isReading: false,
